@@ -32,10 +32,10 @@ class SuppliersCb(CallbackData, prefix="supp"):
 
 # --- Excel-прайсы / товары ---
 class PricesCb(CallbackData, prefix="price"):
-    action: str  # page/view/upload/mode/back/list
+    action: str  # page/view/upload/mode/back/list/clear/clear_ok
     page: int
     supplier_id: int
-    mode: str  # add_missing | upsert | ""
+    mode: str  # add_missing | upsert | replace | confirmation token | ""
 
 
 class ProductsCb(CallbackData, prefix="prod"):

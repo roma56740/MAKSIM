@@ -22,6 +22,7 @@ from keyboards.user import (
 )
 
 router = Router()
+commands_router = Router(name="start_commands")
 
 
 class RegForm(StatesGroup):
@@ -62,7 +63,7 @@ async def _notify_admins_new_registration(
             pass
 
 
-@router.message(CommandStart())
+@commands_router.message(CommandStart())
 async def cmd_start(message: Message, state: FSMContext, settings: Settings) -> None:
     await state.clear()
 

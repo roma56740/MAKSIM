@@ -7,6 +7,8 @@ import os
 import re
 import tempfile
 import hashlib
+from html import escape
+from secrets import token_hex
 from typing import Any
 
 from aiogram import F, Router
@@ -25,6 +27,9 @@ from db import (
     list_suppliers,
 )
 from db.catalog import (
+    clear_supplier_price,
+    get_supplier_price,
+    replace_supplier_price,
     upsert_product_by_code,
     upsert_supplier_price,
     count_products,
@@ -45,6 +50,10 @@ log = logging.getLogger(__name__)
 
 class PriceUpload(StatesGroup):
     waiting_excel = State()
+
+
+class PriceClear(StatesGroup):
+    confirmation = State()
 
 
 # -------------------- basic helpers --------------------
@@ -779,7 +788,7 @@ async def prices_back(call: CallbackQuery, state: FSMContext) -> None:
 
 
 @router.callback_query(PricesCb.filter(F.action == "view"))
-async def prices_supplier_view(call: CallbackQuery, callback_data: PricesCb, settings: Settings) -> None:
+async def prices_supplier_view(call: CallbackQuery, callback_data: PricesCb, settings: Settings, state: FSMContext) -> None:
     if not await is_admin(settings.db_path, call.from_user.id, settings.admin_ids):
         await call.answer("Нет доступа", show_alert=True)
         return
@@ -789,6 +798,9 @@ async def prices_supplier_view(call: CallbackQuery, callback_data: PricesCb, set
         await call.answer("Поставщик не найден", show_alert=True)
         return
 
+    await state.clear()
+    total = await count_products(settings.db_path, int(s["id"]))
+    price = await get_supplier_price(settings.db_path, int(s["id"]))
     kb = InlineKeyboardBuilder()
     kb.row(
         InlineKeyboardButton(
@@ -802,6 +814,10 @@ async def prices_supplier_view(call: CallbackQuery, callback_data: PricesCb, set
             callback_data=PricesCb(action="upload", page=callback_data.page, supplier_id=int(s["id"]), mode="").pack(),
         )
     )
+    kb.row(InlineKeyboardButton(
+        text="🗑 Очистить прайс",
+        callback_data=PricesCb(action="clear", page=callback_data.page, supplier_id=int(s["id"]), mode="").pack(),
+    ))
     kb.row(
         InlineKeyboardButton(
             text="⬅️ Назад",
@@ -811,12 +827,76 @@ async def prices_supplier_view(call: CallbackQuery, callback_data: PricesCb, set
 
     await call.message.answer(
         "📦 <b>Excel-прайс поставщика</b>\n\n"
-        f"🏢 <b>{s['name']}</b>\n"
-        f"🆔 <code>{s['id']}</code>\n\n"
+        f"🏢 <b>{escape(s['name'])}</b>\n"
+        f"🆔 <code>{s['id']}</code>\n"
+        f"Товаров: <b>{total}</b>\n"
+        f"Файл: <b>{escape(str(price.get('file_name') or 'Без имени')) if price else 'Не загружен'}</b>\n\n"
         "Выберите действие:",
         reply_markup=kb.as_markup(),
     )
     await call.answer()
+
+
+@router.callback_query(PricesCb.filter(F.action == "clear"))
+async def prices_clear_request(call: CallbackQuery, callback_data: PricesCb, settings: Settings, state: FSMContext) -> None:
+    if not await is_admin(settings.db_path, call.from_user.id, settings.admin_ids):
+        await call.answer("Нет доступа", show_alert=True)
+        return
+    supplier = await get_supplier(settings.db_path, callback_data.supplier_id)
+    if not supplier:
+        await call.answer("Поставщик не найден", show_alert=True)
+        return
+    total = await count_products(settings.db_path, callback_data.supplier_id)
+    token = token_hex(4)
+    await state.clear()
+    await state.set_state(PriceClear.confirmation)
+    await state.update_data(clear_supplier_id=callback_data.supplier_id, clear_token=token)
+    kb = InlineKeyboardBuilder()
+    kb.button(text="🗑 Да, очистить", callback_data=PricesCb(
+        action="clear_ok", page=callback_data.page, supplier_id=callback_data.supplier_id, mode=token,
+    ).pack())
+    kb.button(text="Отмена", callback_data=PricesCb(
+        action="view", page=callback_data.page, supplier_id=callback_data.supplier_id, mode="",
+    ).pack())
+    kb.adjust(1)
+    await call.message.answer(
+        f"🗑 <b>Очистить прайс {escape(supplier['name'])}?</b>\n\n"
+        f"Будут удалены все товары этого поставщика из каталога (<b>{total}</b>) и загруженный файл прайса.\n"
+        "Карточка поставщика, накладные и ранее созданные КП сохранятся.\n"
+        "После очистки можно загрузить правильный Excel.",
+        reply_markup=kb.as_markup(),
+    )
+    await call.answer()
+
+
+@router.callback_query(PricesCb.filter(F.action == "clear_ok"))
+async def prices_clear_confirm(call: CallbackQuery, callback_data: PricesCb, settings: Settings, state: FSMContext) -> None:
+    if not await is_admin(settings.db_path, call.from_user.id, settings.admin_ids):
+        await call.answer("Нет доступа", show_alert=True)
+        return
+    data = await state.get_data()
+    if (await state.get_state() != PriceClear.confirmation.state
+            or data.get("clear_supplier_id") != callback_data.supplier_id
+            or data.get("clear_token") != callback_data.mode):
+        await call.answer("Подтверждение устарело. Откройте карточку поставщика заново.", show_alert=True)
+        return
+    # Consume the confirmation before the database operation: old buttons cannot clear a later upload.
+    await state.clear()
+    await call.answer()
+    try:
+        deleted = await clear_supplier_price(settings.db_path, callback_data.supplier_id)
+    except Exception:
+        log.exception("Could not clear supplier price supplier_id=%s", callback_data.supplier_id)
+        await call.message.answer("❌ Не удалось очистить прайс. Изменения отменены. Попробуйте ещё раз.")
+        return
+    kb = InlineKeyboardBuilder()
+    kb.button(text="📥 Загрузить правильный Excel", callback_data=PricesCb(
+        action="upload", page=callback_data.page, supplier_id=callback_data.supplier_id, mode="",
+    ).pack())
+    await call.message.answer(
+        f"✅ Прайс очищен. Удалено товаров: <b>{deleted}</b>. Можно загрузить новый файл.",
+        reply_markup=kb.as_markup(),
+    )
 
 
 @router.callback_query(PricesCb.filter(F.action == "list"))
@@ -843,12 +923,17 @@ async def prices_supplier_list(call: CallbackQuery, callback_data: PricesCb, set
 
 
 @router.callback_query(PricesCb.filter(F.action == "upload"))
-async def prices_upload_choose_mode(call: CallbackQuery, callback_data: PricesCb, settings: Settings) -> None:
+async def prices_upload_choose_mode(call: CallbackQuery, callback_data: PricesCb, settings: Settings, state: FSMContext) -> None:
     if not await is_admin(settings.db_path, call.from_user.id, settings.admin_ids):
         await call.answer("Нет доступа", show_alert=True)
         return
 
+    await state.clear()
     kb = InlineKeyboardBuilder()
+    kb.row(InlineKeyboardButton(
+        text="🔄 Заменить прайс целиком",
+        callback_data=PricesCb(action="mode", page=callback_data.page, supplier_id=callback_data.supplier_id, mode="replace").pack(),
+    ))
     kb.row(
         InlineKeyboardButton(
             text="➕ Добавить недостающие",
@@ -871,6 +956,7 @@ async def prices_upload_choose_mode(call: CallbackQuery, callback_data: PricesCb
     await call.message.answer(
         "📥 <b>Загрузка Excel</b>\n\n"
         "Выберите режим:\n"
+        "🔄 Заменить прайс целиком — удалить прежние товары и оставить только позиции из нового файла\n"
         "➕ Добавить недостающие — существующие товары не трогаем\n"
         "♻️ Изменить данные и добавить — обновляем существующие + добавляем новые\n\n"
         "Далее отправьте <b>.xlsx</b> или <b>.xls</b> файлом.",
@@ -885,6 +971,13 @@ async def prices_upload_wait_file(call: CallbackQuery, callback_data: PricesCb, 
         await call.answer("Нет доступа", show_alert=True)
         return
 
+    if callback_data.mode not in {"add_missing", "upsert", "replace"}:
+        await call.answer("Неизвестный режим загрузки", show_alert=True)
+        return
+    supplier = await get_supplier(settings.db_path, callback_data.supplier_id)
+    if not supplier:
+        await call.answer("Поставщик не найден", show_alert=True)
+        return
     await state.clear()
     await state.update_data(
         supplier_id=callback_data.supplier_id,
@@ -894,7 +987,10 @@ async def prices_upload_wait_file(call: CallbackQuery, callback_data: PricesCb, 
     await state.set_state(PriceUpload.waiting_excel)
 
     await call.message.answer(
-        "📄 Пришлите Excel файлом (<b>.xlsx</b> или <b>.xls</b>).\n"
+        f"🏢 <b>{escape(supplier['name'])}</b>\n"
+        + ("🔄 <b>Полная замена прайса.</b> Все прежние товары этого поставщика будут заменены позициями из файла. "
+           "При ошибке загрузки прежний прайс сохранится.\n\n" if callback_data.mode == "replace" else "")
+        + "📄 Пришлите Excel файлом (<b>.xlsx</b> или <b>.xls</b>).\n"
         "Отмена — кнопкой ниже.",
         reply_markup=admin_back_cancel_kb(),
     )
@@ -917,6 +1013,14 @@ async def prices_upload_file(message: Message, state: FSMContext, settings: Sett
     data = await state.get_data()
     supplier_id = int(data["supplier_id"])
     mode = str(data["mode"])
+    if mode not in {"add_missing", "upsert", "replace"}:
+        await state.clear()
+        await message.answer("❌ Откройте загрузку прайса заново и выберите режим.")
+        return
+    if not await get_supplier(settings.db_path, supplier_id):
+        await state.clear()
+        await message.answer("❌ Поставщик не найден.")
+        return
     overwrite = mode == "upsert"
 
     doc = message.document
@@ -935,28 +1039,32 @@ async def prices_upload_file(message: Message, state: FSMContext, settings: Sett
     # ВАЖНО: сохраняем под фиксированным именем (без кириллицы/пробелов) — меньше проблем на Windows
     with tempfile.TemporaryDirectory() as td:
         path = os.path.join(td, f"upload{ext}")
-        await bot.download(doc, destination=path)
-
         try:
+            await bot.download(doc, destination=path)
             rows, meta = parse_products_auto_excel(path, supplier_id=supplier_id)
         except Exception as e:
             logging.exception("Excel parse error")
-            await message.answer(f"❌ Ошибка чтения Excel: <code>{type(e).__name__}: {e}</code>")
+            await message.answer(f"❌ Ошибка чтения Excel: <code>{escape((type(e).__name__ + ': ' + str(e))[:700])}</code>\nПрайс не изменён.")
             return
 
-    await upsert_supplier_price(
-        settings.db_path,
-        supplier_id=supplier_id,
-        tg_file_id=doc.file_id,
-        file_name=name,
-        uploaded_by=message.from_user.id,
-    )
+    if not rows:
+        await message.answer("❌ В файле не найдено товаров. Прайс не изменён. Проверьте файл и отправьте его ещё раз.")
+        return
+
+    if mode != "replace":
+        await upsert_supplier_price(
+            settings.db_path,
+            supplier_id=supplier_id,
+            tg_file_id=doc.file_id,
+            file_name=name,
+            uploaded_by=message.from_user.id,
+        )
 
     present_fields = set((meta.get("columns") or {}).keys())
     cols = ", ".join(sorted(present_fields))
     await message.answer(
         "✅ <b>Формат определён автоматически</b>\n"
-        f"Лист: <b>{meta.get('sheet')}</b>\n"
+        f"Лист: <b>{escape(str(meta.get('sheet')))}</b>\n"
         f"Строка заголовков: <b>{meta.get('header_row')}</b>\n"
         f"Колонки: <code>{cols or '—'}</code>\n\n"
         f"📦 Начинаю обработку: <b>{len(rows)}</b> строк(и). Режим: <b>{mode}</b>"
@@ -964,6 +1072,8 @@ async def prices_upload_file(message: Message, state: FSMContext, settings: Sett
 
     created = updated = skipped = errors = 0
     first_error: str | None = None
+    replacements: list[dict[str, Any]] = []
+    deleted = 0
 
     # ВАЖНО:
     # - если в файле НЕТ колонки (например, "цена"), мы НЕ трогаем цену в БД
@@ -1051,6 +1161,14 @@ async def prices_upload_file(message: Message, state: FSMContext, settings: Sett
                 ensure_ascii=False
             )
 
+            if mode == "replace":
+                for field in ("price", "discount_percent", "final_price", "volume"):
+                    value = payload.get(field)
+                    if value is not None and not math.isfinite(float(value)):
+                        raise ValueError(f"Некорректное числовое значение: {field}")
+                replacements.append(payload)
+                continue
+
             status, _pid = await upsert_product_by_code(
                 settings.db_path,
                 supplier_id=supplier_id,
@@ -1072,6 +1190,23 @@ async def prices_upload_file(message: Message, state: FSMContext, settings: Sett
             if first_error is None:
                 first_error = f"Строка {i}, код {r.get('code', '?')}: {type(e).__name__}: {e}"
 
+    if mode == "replace":
+        if errors:
+            await message.answer(
+                "❌ Полная замена отменена: в файле есть ошибки. Прежний прайс сохранён.\n"
+                f"<code>{escape((first_error or '')[:700])}</code>\nИсправьте файл и отправьте его ещё раз."
+            )
+            return
+        try:
+            deleted, created = await replace_supplier_price(
+                settings.db_path, supplier_id, replacements, tg_file_id=doc.file_id,
+                file_name=name, uploaded_by=message.from_user.id,
+            )
+        except Exception:
+            log.exception("Price replacement failed supplier_id=%s", supplier_id)
+            await message.answer("❌ Не удалось заменить прайс. Прежние товары и файл сохранены. Попробуйте ещё раз.")
+            return
+
     await state.clear()
 
     text = (
@@ -1082,6 +1217,8 @@ async def prices_upload_file(message: Message, state: FSMContext, settings: Sett
         f"⚠️ Ошибок: <b>{errors}</b>\n"
     )
     if first_error:
-        text += f"\n<b>Первая ошибка:</b>\n<code>{first_error}</code>"
+        text += f"\n<b>Первая ошибка:</b>\n<code>{escape(first_error[:700])}</code>"
+    if mode == "replace":
+        text += f"\n🔄 Прайс полностью заменён. Прежних товаров удалено: <b>{deleted}</b>."
 
     await message.answer(text, reply_markup=admin_main_kb())

@@ -4,6 +4,7 @@ import math
 from datetime import datetime
 
 from aiogram import F, Router
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, Message
@@ -274,7 +275,11 @@ async def _render_user_list(cbq: CallbackQuery, settings: Settings, tg_id: int, 
     kb.attach(nav)
     kb.adjust(2, 1, 2)
 
-    await cbq.message.edit_text("\n".join(lines), reply_markup=kb.as_markup())
+    try:
+        await cbq.message.edit_text("\n".join(lines), reply_markup=kb.as_markup())
+    except TelegramBadRequest as exc:
+        if "message is not modified" not in str(exc).lower():
+            raise
     await cbq.answer()
 
 

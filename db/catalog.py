@@ -251,21 +251,28 @@ async def upsert_supplier_price(
     file_name: str | None,
     uploaded_by: int | None,
 ) -> None:
-    now = _utcnow()
     async with aiosqlite.connect(db_path) as db:
-        await db.execute(
-            """
-            INSERT INTO supplier_prices (supplier_id, tg_file_id, file_name, uploaded_by, uploaded_at)
-            VALUES (?, ?, ?, ?, ?)
-            ON CONFLICT(supplier_id) DO UPDATE SET
-                tg_file_id = excluded.tg_file_id,
-                file_name = excluded.file_name,
-                uploaded_by = excluded.uploaded_by,
-                uploaded_at = excluded.uploaded_at
-            """,
-            (supplier_id, tg_file_id, file_name, uploaded_by, now),
-        )
+        await _save_supplier_price(db, supplier_id, tg_file_id, file_name, uploaded_by)
         await db.commit()
+
+
+async def _save_supplier_price(
+    db: aiosqlite.Connection, supplier_id: int, tg_file_id: str,
+    file_name: str | None, uploaded_by: int | None,
+) -> None:
+    now = _utcnow()
+    await db.execute(
+        """
+        INSERT INTO supplier_prices (supplier_id, tg_file_id, file_name, uploaded_by, uploaded_at)
+        VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(supplier_id) DO UPDATE SET
+            tg_file_id = excluded.tg_file_id,
+            file_name = excluded.file_name,
+            uploaded_by = excluded.uploaded_by,
+            uploaded_at = excluded.uploaded_at
+        """,
+        (supplier_id, tg_file_id, file_name, uploaded_by, now),
+    )
 
 
 async def get_supplier_price(db_path: str, supplier_id: int) -> dict[str, Any] | None:
@@ -274,6 +281,83 @@ async def get_supplier_price(db_path: str, supplier_id: int) -> dict[str, Any] |
         cur = await db.execute("SELECT * FROM supplier_prices WHERE supplier_id = ?", (supplier_id,))
         row = await cur.fetchone()
         return dict(row) if row else None
+
+
+async def _clear_supplier_price(db: aiosqlite.Connection, supplier_id: int) -> int:
+    if not await (await db.execute("SELECT 1 FROM suppliers WHERE id=?", (supplier_id,))).fetchone():
+        raise ValueError("Поставщик не найден")
+    cursor = await db.execute("DELETE FROM products WHERE supplier_id=?", (supplier_id,))
+    deleted = cursor.rowcount
+    await db.execute("DELETE FROM supplier_prices WHERE supplier_id=?", (supplier_id,))
+    return deleted
+
+
+async def clear_supplier_price(db_path: str, supplier_id: int) -> int:
+    """Remove only this supplier's catalog and price file; preserve invoice/KP history."""
+    async with aiosqlite.connect(db_path, timeout=30) as db:
+        await db.execute("PRAGMA foreign_keys=ON")
+        await db.execute("BEGIN IMMEDIATE")
+        try:
+            deleted = await _clear_supplier_price(db, supplier_id)
+            await db.commit()
+            return deleted
+        except BaseException:
+            await db.rollback()
+            raise
+
+
+async def replace_supplier_price(
+    db_path: str,
+    supplier_id: int,
+    products: list[dict[str, Any]],
+    *,
+    tg_file_id: str,
+    file_name: str | None,
+    uploaded_by: int | None,
+) -> tuple[int, int]:
+    """Replace products and file in one transaction, rolling everything back on failure."""
+    if not products or any(not str(row.get("code") or "").strip() for row in products):
+        raise ValueError("В новом прайсе нет товаров или указан пустой код товара")
+    await _ensure_products_search_schema(db_path=db_path)
+    async with aiosqlite.connect(db_path, timeout=30) as db:
+        await db.execute("PRAGMA foreign_keys=ON")
+        await db.execute("BEGIN IMMEDIATE")
+        try:
+            deleted = await _clear_supplier_price(db, supplier_id)
+            columns = set(await _get_products_columns(db))
+            allowed = [
+                "supplier_id", "source_pk", "code", "title", "strength", "volume",
+                "description", "price", "discount_percent", "final_price", "product_type",
+                "stock_qty", "url", "image_url", "image_path", "extra_json", "search_text",
+                "created_at", "updated_at",
+            ]
+            insert_cols = [name for name in allowed if name in columns]
+            update_cols = [name for name in insert_cols if name not in {"supplier_id", "code", "created_at"}]
+            now = _utcnow()
+            values = []
+            for product in products:
+                row = dict(product)
+                row.update(supplier_id=supplier_id, created_at=now, updated_at=now)
+                row["search_text"] = _build_search_text(row)
+                if isinstance(row.get("extra_json"), (dict, list)):
+                    row["extra_json"] = json.dumps(row["extra_json"], ensure_ascii=False)
+                values.append([row.get(name) for name in insert_cols])
+            await db.executemany(
+                f"INSERT INTO products ({', '.join(insert_cols)}) "
+                f"VALUES ({', '.join('?' for _ in insert_cols)}) "
+                "ON CONFLICT(supplier_id, code) DO UPDATE SET "
+                + ", ".join(f"{name}=excluded.{name}" for name in update_cols),
+                values,
+            )
+            await _save_supplier_price(db, supplier_id, tg_file_id, file_name, uploaded_by)
+            count = (await (await db.execute(
+                "SELECT COUNT(*) FROM products WHERE supplier_id=?", (supplier_id,)
+            )).fetchone())[0]
+            await db.commit()
+            return deleted, int(count)
+        except BaseException:
+            await db.rollback()
+            raise
 
 
 # -------------------- products: basic --------------------

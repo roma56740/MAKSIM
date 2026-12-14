@@ -15,7 +15,7 @@ from services.site_registration_api import start_site_registration_api
 from handlers.user.pending_block import router as pending_router
 from handlers.user.catalog import router as user_catalog_router
 from handlers.user.suppliers import router as user_suppliers_router
-from handlers.start import router as start_router
+from handlers.start import commands_router as start_commands_router, router as start_router
 from handlers.user.kp_build import router as kp_build_router
 from handlers.user.profile import router as user_profile_router
 from handlers.user.invoices import router as user_invoices_router
@@ -72,6 +72,9 @@ async def main() -> None:
     dp["settings"] = settings
     bot.session.middleware(ManagerOutgoingCleanup(settings))
     dp.update.outer_middleware(ManagerIncomingCleanup(settings))
+
+    # /start must leave any active form or chat before its catch-all handler sees the command.
+    dp.include_router(start_commands_router)
 
     # Подтверждение регистрации сайта должно обрабатываться даже для новых
     # пользователей, которые ещё не получили обычный доступ к боту.
